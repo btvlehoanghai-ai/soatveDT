@@ -96,7 +96,7 @@ function start() {
     openShow();
   }).catch(function (e) { toast(e.message); });
 }
-function openShow() { mainView(); loadList(); startCam(); clearInterval(S.tm); S.tm = setInterval(function () { if (!document.hidden) loadList(); }, 12000); }
+function openShow() { mainView(); loadList(); startCam(); fkSaveQ(); fkFlush(); clearInterval(S.tm); S.tm = setInterval(function () { if (!document.hidden && !FK.busy) loadList(); }, 15000); }
 function curShow() { return S.shows.filter(function (s) { return s.id === S.showId; })[0] || {}; }
 /* Bước 1: bắt buộc chọn suất diễn trước khi soát vé */
 function pickView() {
@@ -117,7 +117,7 @@ function mainView() {
   var cs = curShow();
   $('#app').innerHTML = '<div class="banner"><div style="flex:1"><small>ĐANG SOÁT VÉ SUẤT</small><b>' + WD[new Date(cs.date + 'T12:00:00+07:00').getUTCDay()] + ' ' + fd(cs.date) + ' · ' + esc(cs.time) + '</b><span>' + esc(cs.title) + (cs.date !== today() ? ' · ⚠️ không phải suất hôm nay' : '') + '</span></div><button class="btn sm light" id="chg">🔄 Đổi suất</button></div>' +
     '<div class="grid"><div><div class="card row" style="justify-content:space-between"><div><div class="small muted">Đã check-in</div><div class="big" id="c1">–</div></div><div style="text-align:right"><div class="small muted">Chưa check-in</div><div class="big" id="c2" style="color:#c2410c">–</div></div><div class="bar" style="width:100%"><i id="cb"></i></div></div>' +
-    '<div class="res" id="res"><div class="ic">📷</div><h2>Sẵn sàng soát vé</h2><div>Đưa mã QR vào khung camera – tự ghi nhận ngay</div></div>' +
+    '<div class="small" id="sync" style="text-align:right;margin:-4px 0 6px"></div><div class="res" id="res"><div class="ic">📷</div><h2>Sẵn sàng soát vé</h2><div>Đưa mã QR vào khung camera – tự ghi nhận ngay</div></div>' +
     '<div class="cam" style="margin-top:12px"><video id="vid" playsinline muted></video><div class="fr"></div><div class="msg" id="cmsg"><div style="font-size:40px">📷</div><button class="btn" id="con">Bật camera</button></div></div>' +
     '<div class="row" style="margin-top:10px"><button class="btn dark grow" id="coff">⏹ Tắt camera</button><label class="btn gold grow" style="text-align:center">📸 Chụp ảnh QR<input type="file" accept="image/*" capture="environment" id="shot" hidden></label></div>' +
     '<div class="card" style="margin-top:12px"><label><span>Máy quét mã vạch (tự ghi nhận) / gõ số thứ tự rồi Enter</span><input class="inp" id="ki" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="VD: 15"></label></div>' +
@@ -138,14 +138,84 @@ function mainView() {
   $$('.seg button').forEach(function (b) { b.classList.toggle('on', b.dataset.f === S.filter); b.onclick = function () { S.filter = b.dataset.f; $$('.seg button').forEach(function (x) { x.classList.toggle('on', x === b); }); drawList(); }; });
   $('#q').oninput = function () { S.q = this.value.toLowerCase(); drawList(); };
 }
+/* Soát vé nhanh: tải trước danh sách vé của suất, kiểm tra ngay trên máy, gửi lên máy chủ theo lô */
+var FK = { sid: '', show: null, map: {}, seq: {}, q: [], busy: false, err: 0 };
+try { FK.q = JSON.parse(ls('sv_q') || '[]') || []; } catch (e) { FK.q = []; }
+function fkParse(raw) {
+  var s0 = String(raw || '').trim(), mk = s0.match(/[?&]ck=([^&#\s]+)/i);
+  if (mk) { try { s0 = decodeURIComponent(mk[1].replace(/\+/g, ' ')); } catch (e) { s0 = mk[1]; } }
+  var s = s0.toUpperCase().replace(/Đ/g, 'D'); try { s = s.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) { }
+  var m = s.match(/^DT\W*(\d{4})\W*(\d{2})\W*(\d{2})\W*(\d{1,3})(?:\W+([A-Z0-9]{4,10}))?$/); if (!m) return null;
+  var q = parseInt(m[4], 10);
+  return { code: 'DT.' + m[1] + '.' + m[2] + ':' + m[3] + '.' + (q < 10 ? '0' + q : q), dm: m[1], tm: m[2] + ':' + m[3], q: q, secret: m[5] || '' };
+}
+function fkHash(code, sec) {
+  if (!window.crypto || !crypto.subtle || typeof TextEncoder === 'undefined') return Promise.reject(new Error('nohash'));
+  return crypto.subtle.digest('SHA-256', new TextEncoder().encode(code + '|' + String(sec).toUpperCase())).then(function (b) { return Array.prototype.map.call(new Uint8Array(b).slice(0, 8), function (x) { return (x < 16 ? '0' : '') + x.toString(16); }).join(''); });
+}
+function fkNow() { var d = new Date(Date.now() + 7 * 3600000).toISOString(); return d.slice(0, 10) + ' ' + d.slice(11, 19); }
+function fkCounts() { var t = 0, k = 0; for (var c in FK.map) { var x = FK.map[c]; if (x.st === 'ok') { t++; if (x.at) k++; } } return { total: t, checked: k }; }
+function fkSaveQ() { ls('sv_q', JSON.stringify(FK.q)); var el = $('#sync'); if (el) el.innerHTML = FK.q.length ? '⏫ Đang đồng bộ ' + FK.q.length + ' lượt' + (FK.err ? ' (mạng yếu – tự thử lại)' : '') : '<span style="color:#15803d">✓ Đã đồng bộ</span>'; }
 function loadList() {
   if (!S.showId) return;
-  api('listOrders', S.tok, S.showId).then(function (r) {
-    var L = [];
-    r.orders.forEach(function (o) { if (o.status === 'paid') o.tickets.forEach(function (t) { if (t.status === 'valid') L.push({ seq: t.seq, code: t.code, at: t.checkinAt, by: t.checkinBy, name: o.name, phone: o.phone }); }); });
-    S.list = L.sort(function (a, b) { return a.seq - b.seq; }); counts(); drawList();
+  var sid = S.showId;
+  api('checkinPack', S.tok, sid).then(function (p) {
+    if (S.showId !== sid) return;
+    var pend = {}; FK.q.forEach(function (x) { if (x.sid === sid) pend[x.code] = 1; });
+    var m = {}, sq = {};
+    p.list.forEach(function (t) { var old = FK.sid === sid ? FK.map[t.c] : null; if (pend[t.c] && !t.at) { t.at = (old && old.at) || fkNow(); t.pending = 1; } m[t.c] = t; if (t.st === 'ok') sq[t.q] = t; });
+    FK.sid = sid; FK.show = p.show; FK.map = m; FK.seq = sq;
+    var L = []; for (var c in m) if (m[c].st === 'ok') L.push({ seq: m[c].q, code: 'Đ' + c.slice(1), at: m[c].at, by: m[c].by, name: m[c].n, phone: m[c].p, pending: m[c].pending });
+    S.list = L.sort(function (a, b) { return a.seq - b.seq; }); counts(); drawList(); fkSaveQ();
   }).catch(function () { });
 }
+function fkCheck(raw, manual) {
+  if (!FK.show || FK.sid !== S.showId) return Promise.resolve(null);
+  var t = null, p = null, r0 = String(raw || '').trim();
+  if (manual && /^\d{1,3}$/.test(r0)) { t = FK.seq[parseInt(r0, 10)]; if (!t) return Promise.resolve(null); }
+  else {
+    p = fkParse(r0);
+    if (!p) return Promise.resolve(manual ? null : { result: 'invalid', message: 'Mã QR không phải vé Đất Thép.' });
+    var dm = FK.show.date.slice(8, 10) + FK.show.date.slice(5, 7);
+    if (p.dm !== dm || p.tm !== FK.show.time) return Promise.resolve({ result: 'wrong_show', message: 'Vé thuộc suất ' + p.dm.slice(0, 2) + '/' + p.dm.slice(2) + ' lúc ' + p.tm + ', không phải suất đang soát.' });
+    t = FK.map[p.code]; if (!t) return Promise.resolve(null);
+    if (!manual && !p.secret) return Promise.resolve({ result: 'invalid', message: 'Mã QR không hợp lệ (thiếu mã bảo mật).' });
+  }
+  var v = p && p.secret ? fkHash(p.code, p.secret).then(function (h) { return h === t.h; }) : Promise.resolve(true);
+  return v.then(function (good) {
+    var tk = { code: 'Đ' + t.c.slice(1), seq: t.q, holder: t.n, orderId: t.o, total: t.t, checkinAt: t.at };
+    if (!good) return { result: 'invalid', message: 'Mã QR không hợp lệ (sai mã bảo mật) – nghi vé giả.' };
+    if (t.st === 'x') return { result: 'cancelled', message: 'Vé đã bị huỷ.', ticket: tk };
+    if (t.st === 'u') return { result: 'unpaid', message: 'Đơn hàng chưa thanh toán.', ticket: tk };
+    if (t.at) return { result: 'already', message: 'Vé đã check-in lúc ' + String(t.at).slice(11, 16) + (t.by ? ' (' + t.by + ')' : '') + '.', ticket: tk, counts: fkCounts() };
+    t.at = fkNow(); t.pending = 1; tk.checkinAt = t.at;
+    FK.q.push({ id: Date.now() + '-' + Math.random().toString(36).slice(2, 6), sid: FK.sid, code: t.c, raw: p ? r0 : String(t.q), manual: !p || !p.secret });
+    fkSaveQ(); clearTimeout(FK.ft); FK.ft = setTimeout(fkFlush, 250);
+    var left = 0; for (var c in FK.map) { var x = FK.map[c]; if (x.o === t.o && x.st === 'ok' && !x.at) left++; }
+    return { result: 'ok', message: 'Check-in thành công.', ticket: tk, orderLeft: left, counts: fkCounts(), local: true };
+  }).catch(function () { return null; });
+}
+function fkFlush() {
+  if (FK.busy || !FK.q.length || !S.tok) return;
+  var sid = FK.q[0].sid, batch = FK.q.filter(function (x) { return x.sid === sid; }).slice(0, 30);
+  FK.busy = true;
+  api('checkinBatch', S.tok, sid, batch.map(function (x) { return { id: x.id, raw: x.raw, manual: x.manual }; })).then(function (r) {
+    FK.busy = false; FK.err = 0;
+    var done = {}; batch.forEach(function (x) { done[x.id] = x; });
+    r.results.forEach(function (x) {
+      var it = done[x.id], t = it && FK.sid === sid ? FK.map[it.code] : null;
+      if (t) t.pending = 0;
+      if (x.result === 'ok') { if (t && x.at) t.at = x.at; }
+      else if (x.result === 'already') toast('⚠️ Vé ' + (it ? 'Đ' + it.code.slice(1) : '') + ' đã được check-in trước đó (cổng khác).');
+      else { if (t) t.at = ''; Snd.err(); toast('❌ Vé ' + (it ? 'Đ' + it.code.slice(1) : '') + ': ' + x.message + ' – kiểm tra lại khách!'); }
+    });
+    FK.q = FK.q.filter(function (x) { return !done[x.id]; }); fkSaveQ();
+    S.list.forEach(function (y) { var t = FK.map[y.code.replace(/^Đ/, 'D')]; if (t) { y.at = t.at; y.pending = t.pending; } }); drawList(); counts(fkCounts());
+    if (FK.q.length) setTimeout(fkFlush, 100);
+  }).catch(function () { FK.busy = false; FK.err++; fkSaveQ(); setTimeout(fkFlush, Math.min(15000, 2000 * FK.err)); });
+}
+window.addEventListener('online', function () { FK.err = 0; fkFlush(); });
+setInterval(function () { if (FK.q.length && !FK.busy) fkFlush(); }, 5000);
 function counts(c) {
   var t = c ? c.total : S.list.length, k = c ? c.checked : S.list.filter(function (x) { return x.at; }).length;
   if (!$('#c1')) return; $('#c1').textContent = k + '/' + t; $('#c2').textContent = t - k; $('#cb').style.width = (t ? k * 100 / t : 0) + '%';
@@ -153,7 +223,7 @@ function counts(c) {
 function drawList() {
   var el = $('#lst'); if (!el) return;
   var L = S.list.filter(function (x) { return S.filter === 'all' || (S.filter === 'yes' ? x.at : !x.at); }).filter(function (x) { return !S.q || (x.name + ' ' + x.phone + ' ' + x.code).toLowerCase().indexOf(S.q) >= 0; });
-  el.innerHTML = L.length ? L.map(function (x) { return '<div class="li"><span class="sq">' + (x.seq < 10 ? '0' : '') + x.seq + '</span><div class="grow"><b>' + esc(x.name) + '</b><div class="small muted">' + esc(x.code) + ' · ' + esc(x.phone) + (x.at ? ' · ✅ ' + esc(String(x.at).slice(11, 16)) : '') + '</div></div>' + (x.at ? '<button class="btn sm light" data-u="' + esc(x.code) + '">↩ Huỷ</button>' : '<button class="btn sm" data-m="' + esc(x.code) + '">Check-in</button>') + '</div>'; }).join('') : '<p class="muted">Không có khách.</p>';
+  el.innerHTML = L.length ? L.map(function (x) { return '<div class="li"><span class="sq">' + (x.seq < 10 ? '0' : '') + x.seq + '</span><div class="grow"><b>' + esc(x.name) + '</b><div class="small muted">' + esc(x.code) + ' · ' + esc(x.phone) + (x.at ? ' · ✅ ' + esc(String(x.at).slice(11, 16)) + (x.pending ? ' ⏫' : '') : '') + '</div></div>' + (x.at ? '<button class="btn sm light" data-u="' + esc(x.code) + '">↩ Huỷ</button>' : '<button class="btn sm" data-m="' + esc(x.code) + '">Check-in</button>') + '</div>'; }).join('') : '<p class="muted">Không có khách.</p>';
   $$('[data-m]').forEach(function (b) { b.onclick = function () { if (confirm('Check-in thủ công vé ' + b.dataset.m + '?')) check(b.dataset.m, true); }; });
   $$('[data-u]').forEach(function (b) { b.onclick = function () { undo(b.dataset.u); }; });
 }
@@ -162,9 +232,20 @@ function check(raw, manual) {
   if (!S.showId) { toast('Hãy chọn suất diễn trước khi check-in'); return pickView(); }
   if (raw === S.last && Date.now() - S.lastAt < 6000) return;
   S.busy = true; S.last = raw; S.lastAt = Date.now(); Snd.init();
+  fkCheck(raw, manual).then(function (r) { if (r) { S.busy = false; done(r); } else server(raw, manual); });
+}
+function done(r) {
+  show(r);
+  if (r.result === 'ok') Snd.ok(); else if (r.result === 'already') Snd.warn(); else Snd.err();
+  if (r.counts) counts(r.counts);
+  if (r.result === 'ok') { S.list.forEach(function (x) { if (x.code === r.ticket.code) { x.at = r.ticket.checkinAt; x.pending = r.local; } }); drawList(); }
+  S.recent.unshift(r); S.recent = S.recent.slice(0, 12);
+  $('#rec').innerHTML = S.recent.map(function (x) { return '<div class="li"><span>' + ({ ok: '✅', already: '⚠️', wrong_show: '⛔' }[x.result] || '❌') + '</span><div class="grow">' + (x.ticket ? '<b>' + esc(x.ticket.code) + '</b> · ' + esc(x.ticket.holder) : '<b>Không hợp lệ</b>') + '<div class="small muted">' + esc(x.message) + '</div></div></div>'; }).join('');
+}
+function server(raw, manual) {
   var box = $('#res'); box.className = 'res'; box.innerHTML = '<h2>⏳ Đang kiểm tra…</h2>';
   api('checkin', S.tok, raw, S.showId, !!manual).then(function (r) {
-    S.busy = false; show(r);
+    S.busy = false; if (r.result === 'ok' && r.ticket && FK.map[r.ticket.code.replace(/^Đ/, 'D')]) FK.map[r.ticket.code.replace(/^Đ/, 'D')].at = r.ticket.checkinAt; show(r);
     if (r.result === 'ok') Snd.ok(); else if (r.result === 'already') Snd.warn(); else Snd.err();
     if (r.counts) counts(r.counts);
     if (r.result === 'ok') { S.list.forEach(function (x) { if (x.code === r.ticket.code) x.at = r.ticket.checkinAt; }); drawList(); }
@@ -175,7 +256,7 @@ function check(raw, manual) {
 function show(r) {
   var T = { noshow: ['🎭', 'CHƯA CHỌN SUẤT DIỄN'], ok: ['✅', 'HỢP LỆ – MỜI VÀO'], already: ['⚠️', 'VÉ ĐÃ ĐƯỢC CHECK-IN'], wrong_show: ['⛔', 'SAI SUẤT DIỄN'], cancelled: ['❌', 'VÉ ĐÃ BỊ HUỶ'], unpaid: ['❌', 'CHƯA THANH TOÁN'] }[r.result] || ['❌', 'VÉ KHÔNG HỢP LỆ'];
   var t = r.ticket, box = $('#res'); box.className = 'res ' + r.result;
-  box.innerHTML = '<div class="ic">' + T[0] + '</div><h2>' + T[1] + '</h2>' + (t ? '<div class="cd">' + esc(t.code) + '</div><div style="font-weight:700">' + esc(t.holder) + ' · vé số ' + t.seq + '</div><div class="small">Đơn ' + esc(t.orderId) + ' (' + t.total + ' vé)</div>' : '') + '<div style="margin-top:6px">' + esc(r.message) + '</div>' +
+  box.innerHTML = '<div class="ic">' + T[0] + '</div><h2>' + T[1] + '</h2>' + (t ? '<div class="cd">' + esc(t.code) + '</div><div style="font-weight:700">' + esc(t.holder) + ' · vé số ' + t.seq + '</div><div class="small">Đơn ' + esc(t.orderId) + ' (' + t.total + ' vé)</div>' : '') + '<div style="margin-top:6px">' + esc(r.message) + (r.local ? ' <span class="small" style="opacity:.75">⚡ kiểm tra tại máy</span>' : '') + '</div>' +
     (r.result === 'ok' && r.orderLeft > 0 ? '<button class="btn light" style="margin-top:10px" id="all">Check-in luôn ' + r.orderLeft + ' vé còn lại của đơn</button>' : '') +
     ((r.result === 'ok' || r.result === 'already') && t ? '<div><button class="btn sm" style="margin-top:10px;background:rgba(0,0,0,.25);color:#fff" id="und">↩ Huỷ check-in vé này</button></div>' : '');
   var u = $('#und'); if (u) u.onclick = function () { undo(t.code); };
@@ -184,8 +265,9 @@ function show(r) {
 function undo(code) {
   var why = prompt('Huỷ check-in vé ' + code + ' (hoàn lại vé để quét lại).\nLý do:', 'Quét nhầm vé');
   if (why === null) return;
+  var k = code.replace(/^Đ/, 'D'); FK.q = FK.q.filter(function (x) { return x.code !== k; }); fkSaveQ(); if (FK.map[k]) { FK.map[k].at = ''; FK.map[k].pending = 0; }
   api('undoCheckin', S.tok, code, why).then(function (x) {
-    toast('↩ Đã huỷ check-in ' + code); if (x.counts) counts(x.counts);
+    toast('↩ Đã huỷ check-in ' + code); counts(FK.show ? fkCounts() : x.counts);
     S.list.forEach(function (y) { if (y.code === code) { y.at = ''; y.by = ''; } }); drawList();
     var box = $('#res'); box.className = 'res'; box.innerHTML = '<div class="ic">↩</div><h2>ĐÃ HUỶ CHECK-IN</h2><div class="cd">' + esc(code) + '</div><div>Vé có thể quét lại.</div>';
     S.last = '';
@@ -206,19 +288,19 @@ function camMsg(m) { var c = $('#cmsg'); if (!c) return; c.classList.remove('hid
 function stopCam() { cancelAnimationFrame(CAM.raf); if (CAM.s) { CAM.s.getTracks().forEach(function (t) { t.stop(); }); CAM.s = null; } var c = $('#cmsg'); if (c) c.classList.remove('hide'); }
 function loop() {
   if (!CAM.s) return; CAM.raf = requestAnimationFrame(loop);
-  if (Date.now() - CAM.t < 180 || S.busy) return; CAM.t = Date.now();
+  if (Date.now() - CAM.t < 90 || S.busy) return; CAM.t = Date.now();
   var v = $('#vid'); if (!v || v.readyState < 2) return;
   if (CAM.det) { CAM.det.detect(v).then(function (c) { if (c && c[0]) check(c[0].rawValue, false); }).catch(function () { CAM.det = null; }); return; }
   if (typeof jsQR === 'undefined') return;
-  var w = 640, h = Math.round(v.videoHeight * w / v.videoWidth) || 480, c = CAM.cv; c.width = w; c.height = h;
-  var x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(v, 0, 0, w, h);
-  var r = jsQR(x.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' }); if (r && r.data) check(r.data, false);
+  var vw = v.videoWidth || 640, vh = v.videoHeight || 480, sd = Math.round(Math.min(vw, vh) * 0.8), w = 480, c = CAM.cv; c.width = w; c.height = w;
+  var x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(v, (vw - sd) / 2, (vh - sd) / 2, sd, sd, 0, 0, w, w);
+  var r = jsQR(x.getImageData(0, 0, w, w).data, w, w, { inversionAttempts: 'dontInvert' }); if (r && r.data) check(r.data, false);
 }
 function decodeFile(f) {
   var img = new Image(), u = URL.createObjectURL(f);
   img.onload = function () {
     var dec = function (m) { var s = Math.min(1, m / Math.max(img.width, img.height)), c = document.createElement('canvas'); c.width = img.width * s; c.height = img.height * s; var x = c.getContext('2d'); x.drawImage(img, 0, 0, c.width, c.height); return jsQR(x.getImageData(0, 0, c.width, c.height).data, c.width, c.height); };
-    var r = dec(1000) || dec(1600) || dec(700); URL.revokeObjectURL(u);
+    var r = dec(900) || dec(1400) || dec(600); URL.revokeObjectURL(u);
     if (r) check(r.data, false); else { Snd.err(); show({ result: 'invalid', message: 'Không đọc được mã QR trong ảnh. Hãy chụp gần và rõ hơn.' }); }
   };
   img.src = u;
