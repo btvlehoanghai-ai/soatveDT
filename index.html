@@ -141,13 +141,18 @@ function mainView() {
 /* Soát vé nhanh: tải trước danh sách vé của suất, kiểm tra ngay trên máy, gửi lên máy chủ theo lô */
 var FK = { sid: '', show: null, map: {}, seq: {}, q: [], busy: false, err: 0 };
 try { FK.q = JSON.parse(ls('sv_q') || '[]') || []; } catch (e) { FK.q = []; }
-function fkParse(raw) {
+function fkCanon(s) { s = String(s || '').toUpperCase().replace(/Đ/g, 'D'); try { s = s.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) { } return s.replace(/[^A-Z0-9]/g, ''); }
+/* Tách "mã vé + mã bảo mật" (khớp với parseScan_ trên máy chủ) – không phụ thuộc cú pháp mã vé */
+function fkCands(raw) {
   var s0 = String(raw || '').trim(), mk = s0.match(/[?&]ck=([^&#\s]+)/i);
   if (mk) { try { s0 = decodeURIComponent(mk[1].replace(/\+/g, ' ')); } catch (e) { s0 = mk[1]; } }
-  var s = s0.toUpperCase().replace(/Đ/g, 'D'); try { s = s.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) { }
-  var m = s.match(/^DT\W*(\d{4})\W*(\d{2})\W*(\d{2})\W*(\d{1,3})(?:\W+([A-Z0-9]{4,10}))?$/); if (!m) return null;
-  var q = parseInt(m[4], 10);
-  return { code: 'DT.' + m[1] + '.' + m[2] + ':' + m[3] + '.' + (q < 10 ? '0' + q : q), dm: m[1], tm: m[2] + ':' + m[3], q: q, secret: m[5] || '' };
+  var bar = s0.split(/\||%7C/i);
+  if (bar.length > 1) return [{ key: fkCanon(bar[0]), secret: fkCanon(bar[1]) }];
+  var up = s0.toUpperCase().replace(/Đ/g, 'D'); try { up = up.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) { }
+  var tk = up.split(/[^A-Z0-9]+/).filter(function (x) { return x; }), out = [];
+  if (tk.length > 1) out.push({ key: tk.slice(0, -1).join(''), secret: tk[tk.length - 1] });
+  if (tk.length) out.push({ key: tk.join(''), secret: '' });
+  return out;
 }
 function fkHash(code, sec) {
   if (!window.crypto || !crypto.subtle || typeof TextEncoder === 'undefined') return Promise.reject(new Error('nohash'));
@@ -162,26 +167,26 @@ function loadList() {
   api('checkinPack', S.tok, sid).then(function (p) {
     if (S.showId !== sid) return;
     var pend = {}; FK.q.forEach(function (x) { if (x.sid === sid) pend[x.code] = 1; });
-    var m = {}, sq = {};
-    p.list.forEach(function (t) { var old = FK.sid === sid ? FK.map[t.c] : null; if (pend[t.c] && !t.at) { t.at = (old && old.at) || fkNow(); t.pending = 1; } m[t.c] = t; if (t.st === 'ok') sq[t.q] = t; });
-    FK.sid = sid; FK.show = p.show; FK.map = m; FK.seq = sq;
+    var m = {}, sq = {}, ky = {};
+    p.list.forEach(function (t) { var old = FK.sid === sid ? FK.map[t.c] : null; if (pend[t.c] && !t.at) { t.at = (old && old.at) || fkNow(); t.pending = 1; } m[t.c] = t; ky[fkCanon(t.c)] = t; if (t.st === 'ok') sq[t.q] = t; });
+    FK.sid = sid; FK.show = p.show; FK.map = m; FK.key = ky; FK.seq = sq;
     var L = []; for (var c in m) if (m[c].st === 'ok') L.push({ seq: m[c].q, code: 'Đ' + c.slice(1), at: m[c].at, by: m[c].by, name: m[c].n, phone: m[c].p, pending: m[c].pending });
     S.list = L.sort(function (a, b) { return a.seq - b.seq; }); counts(); drawList(); fkSaveQ();
   }).catch(function () { });
 }
 function fkCheck(raw, manual) {
   if (!FK.show || FK.sid !== S.showId) return Promise.resolve(null);
-  var t = null, p = null, r0 = String(raw || '').trim();
+  var t = null, sec = '', r0 = String(raw || '').trim();
   if (manual && /^\d{1,3}$/.test(r0)) { t = FK.seq[parseInt(r0, 10)]; if (!t) return Promise.resolve(null); }
   else {
-    p = fkParse(r0);
-    if (!p) return Promise.resolve(manual ? null : { result: 'invalid', message: 'Mã QR không phải vé Đất Thép.' });
-    var dm = FK.show.date.slice(8, 10) + FK.show.date.slice(5, 7);
-    if (p.dm !== dm || p.tm !== FK.show.time) return Promise.resolve({ result: 'wrong_show', message: 'Vé thuộc suất ' + p.dm.slice(0, 2) + '/' + p.dm.slice(2) + ' lúc ' + p.tm + ', không phải suất đang soát.' });
-    t = FK.map[p.code]; if (!t) return Promise.resolve(null);
-    if (!manual && !p.secret) return Promise.resolve({ result: 'invalid', message: 'Mã QR không hợp lệ (thiếu mã bảo mật).' });
+    var cs = fkCands(r0);
+    if (!cs.length) return Promise.resolve(manual ? null : { result: 'invalid', message: 'Mã QR không phải vé Đất Thép.' });
+    for (var i = 0; i < cs.length && !t; i++) { t = (FK.key || {})[cs[i].key] || null; if (t) sec = cs[i].secret; }
+    if (!t) return Promise.resolve(null);
+    if (!manual && !sec) return Promise.resolve({ result: 'invalid', message: 'Mã QR không hợp lệ (thiếu mã bảo mật).' });
   }
-  var v = p && p.secret ? fkHash(p.code, p.secret).then(function (h) { return h === t.h; }) : Promise.resolve(true);
+  var p = sec ? { secret: sec } : null;
+  var v = sec ? fkHash(t.c, sec).then(function (h) { return h === t.h; }) : Promise.resolve(true);
   return v.then(function (good) {
     var tk = { code: 'Đ' + t.c.slice(1), seq: t.q, holder: t.n, orderId: t.o, total: t.t, checkinAt: t.at };
     if (!good) return { result: 'invalid', message: 'Mã QR không hợp lệ (sai mã bảo mật) – nghi vé giả.' };
